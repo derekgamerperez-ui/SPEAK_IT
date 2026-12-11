@@ -1,17 +1,20 @@
+
 import os
 import random
 import tempfile
 import unicodedata
 
 import sounddevice as sd
+import numpy as np
 from scipy.io.wavfile import write
 import speech_recognition as sr
 from flask import Flask, render_template, request, redirect, url_for, session
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SPEAK_IT_SECRET", "cambia-esta-clave-local")
+app.secret_key = os.environ.get(
+    "SPEAK_IT_SECRET", "cambia-esta-clave-local"
+)
 
-# Palabras disponibles: español -> inglés.
 PALABRAS = [
     {"es": "MANZANA", "en": "apple"},
     {"es": "PERRO", "en": "dog"},
@@ -38,7 +41,6 @@ PALABRAS = [
     {"es": "VERDE", "en": "green"},
     {"es": "FELIZ", "en": "happy"},
     {"es": "CAKE", "en": "pastel"},
-    
 ]
 
 DIFICULTADES = {
@@ -49,33 +51,65 @@ DIFICULTADES = {
 
 
 def normalizar(texto):
-    """Pasa el texto a minúsculas y elimina puntuación/espacios extra."""
+    """Normaliza el texto para comparar respuestas."""
     texto = unicodedata.normalize("NFKD", texto.lower())
-    texto = "".join(c for c in texto if not unicodedata.combining(c))
-    return "".join(c for c in texto if c.isalnum() or c.isspace()).strip()
+    texto = "".join(
+        c for c in texto
+        if not unicodedata.combining(c)
+    )
+    return "".join(
+        c for c in texto
+        if c.isalnum() or c.isspace()
+    ).strip()
 
 
 def grabar_y_reconocer(duracion=5, frecuencia=16000):
-    """Graba desde el micrófono conectado al equipo donde corre Flask."""
+    """Graba audio y mejora su preparación antes del reconocimiento."""
+
+    reconocedor = sr.Recognizer()
+
+    # Ajustes para adaptarse mejor al ruido ambiental.
+    reconocedor.dynamic_energy_threshold = True
+    reconocedor.pause_threshold = 0.8
+    reconocedor.non_speaking_duration = 0.5
+
     audio = sd.rec(
         int(duracion * frecuencia),
         samplerate=frecuencia,
         channels=1,
         dtype="int16"
     )
+
     sd.wait()
 
-    reconocedor = sr.Recognizer()
+    # Normalización del volumen de la grabación.
+    audio = audio.astype(np.float32)
 
-    # SpeechRecognition puede leer el archivo WAV creado por scipy.
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as archivo:
+    volumen_maximo = np.max(np.abs(audio))
+
+    if volumen_maximo > 0:
+        audio = (audio / volumen_maximo) * 30000
+
+    audio = np.clip(
+        audio, -32768, 32767
+    ).astype(np.int16)
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".wav", delete=False
+    ) as archivo:
         ruta_audio = archivo.name
 
     try:
         write(ruta_audio, frecuencia, audio)
+
         with sr.AudioFile(ruta_audio) as fuente:
             datos = reconocedor.record(fuente)
-        return reconocedor.recognize_google(datos, language="en-US")
+
+        return reconocedor.recognize_google(
+            datos,
+            language="en-US"
+        )
+
     finally:
         if os.path.exists(ruta_audio):
             os.remove(ruta_audio)
@@ -85,10 +119,12 @@ def grabar_y_reconocer(duracion=5, frecuencia=16000):
 def inicio():
     if request.method == "POST":
         dificultad = request.form.get("dificultad", "Facil")
+
         if dificultad not in DIFICULTADES:
             dificultad = "Facil"
 
         total = DIFICULTADES[dificultad]["rondas"]
+
         palabras = PALABRAS.copy()
         random.shuffle(palabras)
 
@@ -144,7 +180,11 @@ def grabar():
 
     try:
         respuesta_usuario = grabar_y_reconocer()
-        correcta = normalizar(respuesta_usuario) == normalizar(respuesta_correcta)
+
+        correcta = (
+            normalizar(respuesta_usuario)
+            == normalizar(respuesta_correcta)
+        )
 
         if correcta:
             session["puntos"] += 10
@@ -160,19 +200,34 @@ def grabar():
     except sr.UnknownValueError:
         correcta = False
         titulo = "🤔 NO LOGRAMOS ENTENDERTE"
-        detalle = f'La palabra correcta era "{respuesta_correcta}". Inténtalo en la próxima ronda.'
+        detalle = (
+            f'La palabra correcta era "{respuesta_correcta}". '
+            "Inténtalo en la próxima ronda."
+        )
+
     except sr.RequestError:
         correcta = False
         titulo = "🌐 ERROR DE CONEXIÓN"
-        detalle = "El reconocimiento de voz necesita internet. Comprueba tu conexión."
+        detalle = (
+            "El reconocimiento de voz necesita internet. "
+            "Comprueba tu conexión."
+        )
+
     except sd.PortAudioError:
         correcta = False
         titulo = "🎙️ NO SE PUDO ACCEDER AL MICRÓFONO"
-        detalle = "Revisa que el micrófono esté conectado y permitido en tu equipo."
-    except Exception as error:
+        detalle = (
+            "Revisa que el micrófono esté conectado "
+            "y permitido en tu equipo."
+        )
+
+    except Exception:
         correcta = False
         titulo = "⚠️ OCURRIÓ UN ERROR"
-        detalle = f"Revisa la configuración del micrófono. Detalle: {error}"
+        detalle = (
+            "No pudimos procesar la grabación. "
+            "Comprueba el micrófono e inténtalo nuevamente."
+        )
 
     session["respondio"] = True
     session["feedback"] = {
@@ -180,20 +235,29 @@ def grabar():
         "titulo": titulo,
         "detalle": detalle,
     }
+
     session.modified = True
+
     return redirect(url_for("juego"))
 
 
 @app.route("/responder", methods=["POST"])
 def responder():
-    """Permite escribir la traducción cuando el jugador no puede hablar."""
+    """Permite escribir la traducción cuando no se puede hablar."""
+
     if not session.get("palabras") or session.get("terminado"):
         return redirect(url_for("inicio"))
 
     if session.get("respondio"):
         return redirect(url_for("juego"))
 
-    respuesta_usuario = request.form.get("respuesta", "").strip()
+    respuesta_usuario = request.form.get(
+        "respuesta", ""
+    ).strip()
+
+    indice = session["ronda"] - 1
+    respuesta_correcta = session["palabras"][indice]["en"]
+
     if not respuesta_usuario:
         session["respondio"] = True
         session["feedback"] = {
@@ -201,12 +265,14 @@ def responder():
             "titulo": "✍️ NO ESCRIBISTE NINGUNA PALABRA",
             "detalle": "Puedes avanzar e intentarlo en la próxima ronda.",
         }
+
         session.modified = True
         return redirect(url_for("juego"))
 
-    indice = session["ronda"] - 1
-    respuesta_correcta = session["palabras"][indice]["en"]
-    correcta = normalizar(respuesta_usuario) == normalizar(respuesta_correcta)
+    correcta = (
+        normalizar(respuesta_usuario)
+        == normalizar(respuesta_correcta)
+    )
 
     if correcta:
         session["puntos"] += 10
@@ -223,7 +289,9 @@ def responder():
             f'Esperado: "{respuesta_correcta}"'
         ),
     }
+
     session.modified = True
+
     return redirect(url_for("juego"))
 
 
@@ -236,11 +304,13 @@ def siguiente():
         session["ronda"] += 1
         session["respondio"] = False
         session.pop("feedback", None)
+
         session.modified = True
         return redirect(url_for("juego"))
 
     session["terminado"] = True
     session.modified = True
+
     return redirect(url_for("resultado"))
 
 
@@ -251,7 +321,11 @@ def resultado():
 
     total_puntos = session["total"] * 10
     puntos = session["puntos"]
-    porcentaje = (puntos / total_puntos) * 100 if total_puntos else 0
+
+    porcentaje = (
+        (puntos / total_puntos) * 100
+        if total_puntos else 0
+    )
 
     if porcentaje == 100:
         rango = "🥇 ¡PERFECTO!"
@@ -274,3 +348,4 @@ def resultado():
 
 if __name__ == "__main__":
     app.run(debug=True)
+
